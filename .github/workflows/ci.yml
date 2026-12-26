@@ -20,9 +20,38 @@ jobs:
           xcodebuild -version
       - name: Unit and boundary tests
         run: swift test --enable-code-coverage
+      - name: Exercise process interruption and index recovery
+        run: |
+          swift build --product harbor-probe
+          python3 Tools/crash_matrix.py
+      - name: Release build on latest SDK
+        run: >-
+          xcodebuild -project Examples/HarborExample.xcodeproj
+          -scheme HarborExample -configuration Release -sdk iphonesimulator
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 22
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pinned runtime toolchain
+        run: xcodebuild -version
       - name: Build runnable example for iOS Simulator
         run: >-
           xcodebuild -project Examples/HarborExample.xcodeproj
-          -scheme HarborExample -sdk iphonesimulator
+          -scheme HarborExample -configuration Debug -sdk iphonesimulator
           -destination 'generic/platform=iOS Simulator'
           -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+      - name: Verify app behavior across two launches
+        timeout-minutes: 14
+        run: python3 Tools/simulator_smoke.py
+      - name: Upload simulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-evidence
+          path: artifacts/
+          if-no-files-found: ignore

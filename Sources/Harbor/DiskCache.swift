@@ -1,182 +1,247 @@
 import Foundation
-import HarborObjC
 
-public enum CacheError: Error {
-    case invalidConfiguration, directoryInUse, unsafeDirectory, invalidKey, oversizedEntry
-    case database(String), invalidIndex, closed
-}
-public enum CacheWriteStage { case contentWritten, indexCommitted }
-public struct CacheStatistics {
-    public internal(set) var hits = 0
-    public internal(set) var misses = 0
-    public internal(set) var evictions = 0
-    public internal(set) var recoveredFiles = 0
-    public internal(set) var recoveredEntries = 0
-    public internal(set) var bytesRead: Int64 = 0
-    public internal(set) var bytesWritten: Int64 = 0
-}
-public struct EvictionCandidate {
-    public let key: String
-    public let bytes: Int64
-    public let reason: String
-}
-public struct TrimResult {
-    public let removedEntries: Int
-    public let removedLogicalBytes: Int64
-    public let fileDeletionFailures: [String]
-}
-private final class DirectoryLease {
-    var fd: Int32
-    init(_ root: URL) throws {
-        fd = root.appendingPathComponent(".harbor.lock").path.withCString { HBLockDirectory($0) }
-        if fd < 0 { throw CacheError.directoryInUse }
-    }
-    deinit { HBUnlockDirectory(fd) }
-}
-
-/// Actor isolation serializes index and content mutations; use a dedicated directory per namespace.
+/// Owns one dedicated directory. No operation suspends between an index change and accounting.
 public actor DiskCache {
-    private let root: URL
-    private let content: URL
+    private let files: ContentFiles
     private var lease: DirectoryLease?
     private var index: Index?
     private let budget: Int64
     private let now: () -> Date
     private let fault: ((CacheWriteStage) throws -> Void)?
-    private var touches: [String: Double] = [:]
-    public private(set) var statistics = CacheStatistics()
+    private var total: Int64
+    // SQLite uses binary UTF-8 equality. Swift String would coalesce canonically equivalent keys.
+    private var touches: [Data: (String, Double)] = [:]
+    public private(set) var statistics: CacheStatistics
 
     public init(directory: URL, capacity: Int64, now: @escaping () -> Date = Date.init,
                 fault: ((CacheWriteStage) throws -> Void)? = nil) throws {
-        guard capacity > 0 else { throw CacheError.invalidConfiguration }
+        guard capacity > 0, directory.isFileURL else { throw CacheError.invalidConfiguration }
         let fm = FileManager.default
         let root = directory.standardizedFileURL
-        if (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { throw CacheError.unsafeDirectory }
+        try ContentFiles.check(root, directory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let lease = try DirectoryLease(root)
         let content = root.appendingPathComponent("content", isDirectory: true)
-        if (try? content.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { throw CacheError.unsafeDirectory }
+        try ContentFiles.check(content, directory: true)
         try fm.createDirectory(at: content, withIntermediateDirectories: true)
-        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
-            if (try? root.appendingPathComponent(name).resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
-                throw CacheError.unsafeDirectory
-            }
+        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"] {
+            try ContentFiles.check(root.appendingPathComponent(name), directory: false)
         }
         let index = try Index(url: root.appendingPathComponent("index.sqlite"))
-        var recovered = CacheStatistics()
-        for entry in try index.all() {
-            guard Self.validFileName(entry.file) else { throw CacheError.invalidIndex }
-            let file = content.appendingPathComponent(entry.file)
-            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-            if values?.isRegularFile != true || values?.isSymbolicLink == true || Int64(values?.fileSize ?? -1) != entry.bytes {
-                try index.remove(entry.key); recovered.recoveredEntries += 1
-            }
-        }
-        let referenced = Set(try index.all().map(\.file))
-        for file in try fm.contentsOfDirectory(at: content, includingPropertiesForKeys: nil) {
-            let name = file.lastPathComponent
-            if Self.validFileName(name), !referenced.contains(name) {
-                try fm.removeItem(at: file); recovered.recoveredFiles += 1
-            } else if file.pathExtension == "tmp", UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil {
-                try fm.removeItem(at: file); recovered.recoveredFiles += 1
-            }
-        }
-        self.root = root; self.content = content; self.lease = lease; self.index = index
-        self.budget = capacity; self.now = now; self.fault = fault; self.statistics = recovered
+        let files = ContentFiles(directory: content)
+        let recovered = try files.reconcile(index)
+        self.files = files
+        self.lease = lease
+        self.index = index
+        self.budget = capacity
+        self.now = now
+        self.fault = fault
+        self.total = recovered.0
+        self.statistics = recovered.1
     }
 
-    private static func validFileName(_ name: String) -> Bool {
-        name.hasSuffix(".blob") && UUID(uuidString: String(name.dropLast(5))) != nil && !name.contains("/")
+    private func db() throws -> Index {
+        guard let index else { throw CacheError.closed }
+        return index
     }
-    private func db() throws -> Index { guard let index else { throw CacheError.closed }; return index }
+
     private func validate(_ key: String) throws {
         guard !key.isEmpty, key.utf8.count <= 1024, !key.utf8.contains(0) else { throw CacheError.invalidKey }
     }
+
+    private func timestamp() throws -> Double {
+        let time = now().timeIntervalSince1970
+        guard time.isFinite else { throw CacheError.invalidConfiguration }
+        return time
+    }
+
     public func put(_ data: Data, forKey key: String, ttl: TimeInterval? = nil) throws {
         try validate(key)
-        guard Int64(data.count) <= budget else { throw CacheError.oversizedEntry }
-        if let ttl, !ttl.isFinite || ttl <= 0 { throw CacheError.invalidConfiguration }
+        let bytes = Int64(data.count)
+        guard bytes <= budget else { throw CacheError.oversizedEntry }
         let index = try db()
         let old = try index.find(key)
-        let name = UUID().uuidString
-        let temporary = content.appendingPathComponent(name + ".tmp")
-        let destination = content.appendingPathComponent(name + ".blob")
-        try data.write(to: temporary, options: .withoutOverwriting)
-        try FileManager.default.moveItem(at: temporary, to: destination)
+        let time = try timestamp()
+        let expiry = ttl.map { time + $0 }
+        if let expiry, !expiry.isFinite || expiry <= time { throw CacheError.invalidConfiguration }
+        let (updated, overflow) = (total - (old?.bytes ?? 0)).addingReportingOverflow(bytes)
+        guard !overflow else { throw CacheError.oversizedEntry }
+        let file = try files.write(data)
         try fault?(.contentWritten)
-        let time = now().timeIntervalSince1970
-        try index.upsert(Entry(key: key, file: destination.lastPathComponent, bytes: Int64(data.count),
-                               expires: ttl.map { time + $0 }, accessed: time))
-        touches[key] = nil
-        statistics.bytesWritten += Int64(data.count)
+        try index.upsert(Entry(key: key, file: file, bytes: bytes, expires: expiry, accessed: time))
+        total = updated
+        touches[Data(key.utf8)] = nil
+        statistics.bytesWritten += bytes
         try fault?(.indexCommitted)
-        if let old { try? FileManager.default.removeItem(at: content.appendingPathComponent(old.file)) }
-        _ = try trim(to: budget)
+        if let old {
+            do { try files.unlink(old.file) }
+            catch { statistics.fileDeletionFailures += 1 }
+        }
+        if total > budget {
+            _ = try trim(to: budget)
+        } else if try index.hasExpired(at: time) {
+            _ = try trim(to: budget)
+        }
     }
+
     public func get(_ key: String) throws -> Data? {
         try validate(key)
-        let index = try db()
-        guard let entry = try index.find(key) else { statistics.misses += 1; return nil }
-        if let expires = entry.expires, expires <= now().timeIntervalSince1970 {
-            try remove(key); statistics.misses += 1; return nil
+        guard let entry = try db().find(key) else {
+            statistics.misses += 1
+            return nil
         }
-        let file = content.appendingPathComponent(entry.file)
-        let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard values?.isRegularFile == true, values?.isSymbolicLink != true else {
-            try remove(key); statistics.misses += 1; return nil
+        let time = try timestamp()
+        guard entry.expires.map({ $0 > time }) ?? true, let data = try files.read(entry) else {
+            _ = try discard([entry], evicted: false)
+            statistics.misses += 1
+            return nil
         }
-        let data = try Data(contentsOf: file)
-        guard Int64(data.count) == entry.bytes else { try remove(key); statistics.misses += 1; return nil }
-        touches[key] = now().timeIntervalSince1970
+        touches[Data(key.utf8)] = (key, time)
         if touches.count >= 64 { try flushAccessTimes() }
-        statistics.hits += 1; statistics.bytesRead += Int64(data.count)
+        statistics.hits += 1
+        statistics.bytesRead += Int64(data.count)
         return data
     }
+
     public func remove(_ key: String) throws {
+        try validate(key)
+        guard let item = try db().find(key) else { return }
+        let failures = try discard([item], evicted: false)
+        if !failures.isEmpty { throw CacheError.unsafeDirectory }
+    }
+
+    public func flushAccessTimes() throws {
+        try db().touch(Array(touches.values))
+        touches.removeAll(keepingCapacity: true)
+    }
+
+    /// Binary key order. Does not count as a cache hit or advance LRU.
+    public func items(after key: String? = nil, limit: Int = 64) throws -> [CacheItem] {
+        if let key { try validate(key) }
+        guard (1...256).contains(limit) else { throw CacheError.invalidConfiguration }
+        let time = try timestamp()
+        return try db().page(after: key, limit: limit).map { item in
+            let accessed = touches[Data(item.key.utf8)]?.1 ?? item.accessed
+            return CacheItem(key: item.key, bytes: item.bytes, expires: item.expires.map(Date.init(timeIntervalSince1970:)),
+                             lastAccess: Date(timeIntervalSince1970: accessed),
+                             isExpired: item.expires.map { $0 <= time } ?? false)
+        }
+    }
+
+    public func usage() throws -> Int64 {
+        _ = try db()
+        return total
+    }
+
+    /// Diagnostics for the query regression tests. Counts rows materialized as Swift entries.
+    func indexWork() throws -> (rows: Int, page: Int) {
         let index = try db()
-        guard let entry = try index.find(key) else { return }
-        try index.remove(key); touches[key] = nil
-        // Index removal first. Failure leaves an orphan that startup recovery can collect.
-        let file = content.appendingPathComponent(entry.file)
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        return (index.rowReads, index.largestPage)
     }
-    public func flushAccessTimes() throws { try db().touch(touches); touches.removeAll() }
-    public func previewTrim(to target: Int64) throws -> [EvictionCandidate] {
-        guard target >= 0 else { throw CacheError.invalidConfiguration }
-        try flushAccessTimes()
-        let entries = try db().all()
-        var total = entries.reduce(Int64(0)) { $0 + $1.bytes }
-        let time = now().timeIntervalSince1970
-        var selected: [EvictionCandidate] = []
-        var keys: Set<String> = []
-        for e in entries where e.expires.map({ $0 <= time }) == true {
-            selected.append(EvictionCandidate(key: e.key, bytes: e.bytes, reason: "expired"))
-            keys.insert(e.key); total -= e.bytes
-        }
-        for e in entries where !keys.contains(e.key) && total > target {
-            selected.append(EvictionCandidate(key: e.key, bytes: e.bytes, reason: "capacity")); total -= e.bytes
-        }
-        return selected
-    }
-    /// Recomputes candidates; a preview isn't a permanent deletion authorization.
-    public func trim(to target: Int64) throws -> TrimResult {
-        let candidates = try previewTrim(to: target)
-        var failures: [String] = []
-        var removed = 0
-        var bytes: Int64 = 0
-        for item in candidates {
-            let index = try db()
-            guard let entry = try index.find(item.key) else { continue }
-            try index.remove(entry.key); touches[entry.key] = nil
-            do { try FileManager.default.removeItem(at: content.appendingPathComponent(entry.file)) }
-            catch { failures.append(entry.file) }
-            removed += 1; bytes += entry.bytes; statistics.evictions += 1
-        }
-        return TrimResult(removedEntries: removed, removedLogicalBytes: bytes, fileDeletionFailures: failures)
-    }
-    public func usage() throws -> Int64 { try db().all().reduce(0) { $0 + $1.bytes } }
+
     public func close() throws {
         guard index != nil else { return }
-        try flushAccessTimes(); index = nil; lease = nil
+        try flushAccessTimes()
+        index = nil
+        lease = nil
+    }
+}
+
+extension DiskCache {
+    /// Apply expired rows first. Within a group a key is the stable tiebreaker.
+    private func select(to target: Int64, at time: Double, limit: Int,
+                        emit: (Entry, String) -> Void) throws {
+        guard target >= 0, limit > 0 else { throw CacheError.invalidConfiguration }
+        let index = try db()
+        var remaining = total
+        var slots = limit
+        for expired in [true, false] {
+            if !expired {
+                guard remaining > target else { return }
+                try flushAccessTimes()
+            }
+            var cursor: Entry?
+            while slots > 0 {
+                let count = min(slots, 64)
+                let page = try index.candidates(expired: expired, at: time, after: cursor, limit: count)
+                for item in page {
+                    if !expired && remaining <= target { return }
+                    remaining -= item.bytes
+                    slots -= 1
+                    emit(item, expired ? "expired" : "capacity")
+                }
+                if page.count < count { break }
+                cursor = page.last
+            }
+            if slots == 0 { return }
+        }
+    }
+
+    /// Returns the complete plan. Use the limit overload to bound the preview's memory.
+    public func previewTrim(to target: Int64) throws -> [EvictionCandidate] {
+        try previewTrim(to: target, limit: .max)
+    }
+
+    public func previewTrim(to target: Int64, limit: Int) throws -> [EvictionCandidate] {
+        var result: [EvictionCandidate] = []
+        try select(to: target, at: timestamp(), limit: limit) { item, reason in
+            result.append(EvictionCandidate(key: item.key, bytes: item.bytes, reason: reason))
+        }
+        return result
+    }
+
+    private func discard(_ entries: [Entry], evicted: Bool) throws -> [String] {
+        guard !entries.isEmpty else { return [] }
+        try db().remove(entries)
+        for entry in entries {
+            total -= entry.bytes
+            touches[Data(entry.key.utf8)] = nil
+        }
+        if evicted { statistics.evictions += entries.count }
+        statistics.committedDeletionBatches += 1
+        try fault?(.indexRemoved)
+        var failures: [String] = []
+        for entry in entries {
+            do { try files.unlink(entry.file) }
+            catch {
+                failures.append(entry.file)
+                statistics.fileDeletionFailures += 1
+            }
+        }
+        return failures
+    }
+
+    /// Commit at most one batch. Call again if hasMore is true. Each call reevaluates the current LRU.
+    public func trimStep(to target: Int64, limit: Int = 64) throws -> TrimResult {
+        guard (1...256).contains(limit) else { throw CacheError.invalidConfiguration }
+        return try step(to: target, limit: limit, at: timestamp())
+    }
+
+    private func step(to target: Int64, limit: Int, at time: Double) throws -> TrimResult {
+        let index = try db()
+        var selected: [Entry] = []
+        try select(to: target, at: time, limit: limit) { entry, _ in selected.append(entry) }
+        let before = total
+        let failures = try discard(selected, evicted: true)
+        let more = try total > target || index.hasExpired(at: time)
+        if more && selected.isEmpty { throw CacheError.invalidIndex }
+        return TrimResult(removedEntries: selected.count, removedLogicalBytes: before - total,
+                          fileDeletionFailures: failures, hasMore: more)
+    }
+
+    /// Multiple small transactions at a single expiry cutoff. A later failure preserves earlier commits.
+    public func trim(to target: Int64) throws -> TrimResult {
+        let time = try timestamp()
+        let before = total
+        var failures: [String] = []
+        var removed = 0
+        while true {
+            let result = try step(to: target, limit: 64, at: time)
+            failures.append(contentsOf: result.fileDeletionFailures)
+            removed += result.removedEntries
+            if !result.hasMore { break }
+        }
+        return TrimResult(removedEntries: removed, removedLogicalBytes: before - total,
+                          fileDeletionFailures: failures, hasMore: false)
     }
 }

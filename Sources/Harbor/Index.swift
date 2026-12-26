@@ -11,84 +11,215 @@ struct Entry {
 
 final class Index {
     private var db: OpaquePointer?
+    private static let columns = "key,file,bytes,expires,accessed"
+    static let expiredSQL = """
+        SELECT \(columns) FROM entries WHERE expires IS NOT NULL AND expires <= ?
+        ORDER BY expires,key LIMIT ?
+        """
+    static let oldestSQL = """
+        SELECT \(columns) FROM entries WHERE expires IS NULL OR expires > ?
+        ORDER BY accessed,key LIMIT ?
+        """
+    private(set) var rowReads = 0
+    private(set) var largestPage = 0
+
     init(url: URL) throws {
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            let error = CacheError.database("open failed")
-            sqlite3_close(db); db = nil; throw error
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            db = nil
+            throw CacheError.database("open failed")
         }
         do {
             try execute("PRAGMA journal_mode=WAL")
             try execute("PRAGMA synchronous=FULL")
-            try execute("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, file TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL CHECK(bytes >= 0), expires REAL, accessed REAL NOT NULL)")
-        } catch { sqlite3_close(db); db = nil; throw error }
+            try execute("""
+                CREATE TABLE IF NOT EXISTS entries (
+                    key TEXT PRIMARY KEY, file TEXT NOT NULL UNIQUE,
+                    bytes INTEGER NOT NULL CHECK(bytes >= 0), expires REAL, accessed REAL NOT NULL
+                )
+                """)
+            try execute("CREATE INDEX IF NOT EXISTS entries_expiry ON entries(expires,key) WHERE expires IS NOT NULL")
+            try execute("CREATE INDEX IF NOT EXISTS entries_lru ON entries(accessed,key)")
+        } catch {
+            sqlite3_close(db)
+            db = nil
+            throw error
+        }
     }
+
     deinit { sqlite3_close(db) }
+
+    private func check(_ code: Int32, _ expected: Int32 = SQLITE_OK) throws {
+        guard code == expected else { throw CacheError.database(String(cString: sqlite3_errmsg(db))) }
+    }
+
     private func prepare(_ sql: String) throws -> OpaquePointer {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
-            throw CacheError.database(String(cString: sqlite3_errmsg(db)))
-        }
+        try check(sqlite3_prepare_v2(db, sql, -1, &statement, nil))
+        guard let statement else { throw CacheError.database("empty statement") }
         return statement
     }
-    private func bind(_ value: String, _ position: Int32, _ statement: OpaquePointer) {
-        _ = value.withCString { sqlite3_bind_text(statement, position, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+
+    private func bind(_ value: String, _ position: Int32, _ statement: OpaquePointer) throws {
+        try check(value.withCString {
+            sqlite3_bind_text(statement, position, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        })
     }
+
     func execute(_ sql: String) throws {
-        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
-            throw CacheError.database(String(cString: sqlite3_errmsg(db)))
-        }
+        try check(sqlite3_exec(db, sql, nil, nil, nil))
     }
-    func all() throws -> [Entry] {
-        let s = try prepare("SELECT key,file,bytes,expires,accessed FROM entries ORDER BY accessed,key")
+
+    private func text(_ statement: OpaquePointer, _ column: Int32) throws -> String {
+        guard sqlite3_column_type(statement, column) == SQLITE_TEXT,
+              let bytes = sqlite3_column_text(statement, column) else { throw CacheError.invalidIndex }
+        let count = Int(sqlite3_column_bytes(statement, column))
+        guard let value = String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8),
+              !value.utf8.contains(0) else { throw CacheError.invalidIndex }
+        return value
+    }
+
+    private func rows(_ sql: String, bindValues: (OpaquePointer) throws -> Void) throws -> [Entry] {
+        let s = try prepare(sql)
         defer { sqlite3_finalize(s) }
+        try bindValues(s)
         var result: [Entry] = []
-        var status = sqlite3_step(s)
-        while status == SQLITE_ROW {
-            result.append(Entry(key: String(cString: sqlite3_column_text(s, 0)),
-                                file: String(cString: sqlite3_column_text(s, 1)), bytes: sqlite3_column_int64(s, 2),
-                                expires: sqlite3_column_type(s, 3) == SQLITE_NULL ? nil : sqlite3_column_double(s, 3),
-                                accessed: sqlite3_column_double(s, 4)))
-            status = sqlite3_step(s)
+        while true {
+            let status = sqlite3_step(s)
+            if status == SQLITE_DONE { break }
+            try check(status, SQLITE_ROW)
+            let key = try text(s, 0)
+            let file = try text(s, 1)
+            let bytes = sqlite3_column_int64(s, 2)
+            let expiryType = sqlite3_column_type(s, 3)
+            let expires = expiryType == SQLITE_NULL ? nil : sqlite3_column_double(s, 3)
+            let accessed = sqlite3_column_double(s, 4)
+            guard !key.isEmpty, key.utf8.count <= 1024, ContentFiles.isBlob(file),
+                  sqlite3_column_type(s, 2) == SQLITE_INTEGER, bytes >= 0,
+                  [SQLITE_NULL, SQLITE_INTEGER, SQLITE_FLOAT].contains(expiryType), expires?.isFinite != false,
+                  [SQLITE_INTEGER, SQLITE_FLOAT].contains(sqlite3_column_type(s, 4)), accessed.isFinite else {
+                throw CacheError.invalidIndex
+            }
+            result.append(Entry(key: key, file: file, bytes: bytes, expires: expires, accessed: accessed))
         }
-        guard status == SQLITE_DONE else { throw CacheError.database("select failed") }
+        rowReads += result.count
+        largestPage = max(largestPage, result.count)
         return result
     }
+
+    func page(after key: String?, limit: Int) throws -> [Entry] {
+        let predicate = key == nil ? "" : " WHERE key > ?"
+        return try rows("SELECT \(Self.columns) FROM entries\(predicate) ORDER BY key LIMIT ?") { s in
+            if let key { try bind(key, 1, s) }
+            try check(sqlite3_bind_int64(s, key == nil ? 1 : 2, Int64(limit)))
+        }
+    }
+
     func find(_ key: String) throws -> Entry? {
-        let s = try prepare("SELECT key,file,bytes,expires,accessed FROM entries WHERE key=?")
-        defer { sqlite3_finalize(s) }
-        bind(key, 1, s)
-        let status = sqlite3_step(s)
-        if status == SQLITE_DONE { return nil }
-        guard status == SQLITE_ROW else { throw CacheError.database("lookup failed") }
-        return Entry(key: String(cString: sqlite3_column_text(s, 0)),
-                     file: String(cString: sqlite3_column_text(s, 1)), bytes: sqlite3_column_int64(s, 2),
-                     expires: sqlite3_column_type(s, 3) == SQLITE_NULL ? nil : sqlite3_column_double(s, 3),
-                     accessed: sqlite3_column_double(s, 4))
+        try rows("SELECT \(Self.columns) FROM entries WHERE key=?") { try bind(key, 1, $0) }.first
     }
+
+    func references(_ file: String) throws -> Bool {
+        let s = try prepare("SELECT 1 FROM entries WHERE file=?")
+        defer { sqlite3_finalize(s) }
+        try bind(file, 1, s)
+        let code = sqlite3_step(s)
+        if code == SQLITE_ROW { return true }
+        try check(code, SQLITE_DONE)
+        return false
+    }
+
+    func hasExpired(at time: Double) throws -> Bool {
+        let s = try prepare("SELECT 1 FROM entries WHERE expires IS NOT NULL AND expires <= ? LIMIT 1")
+        defer { sqlite3_finalize(s) }
+        try check(sqlite3_bind_double(s, 1, time))
+        let code = sqlite3_step(s)
+        if code == SQLITE_ROW { return true }
+        try check(code, SQLITE_DONE)
+        return false
+    }
+
+    func candidates(expired: Bool, at time: Double, after last: Entry?, limit: Int) throws -> [Entry] {
+        let base = expired ? Self.expiredSQL : Self.oldestSQL
+        let sql: String
+        if last != nil {
+            let condition = expired ? "expires IS NOT NULL AND expires <= ?" : "(expires IS NULL OR expires > ?)"
+            let order = expired ? "expires,key" : "accessed,key"
+            sql = """
+                SELECT \(Self.columns) FROM entries WHERE \(condition) AND (\(order)) > (?,?)
+                ORDER BY \(order) LIMIT ?
+                """
+        } else {
+            sql = base
+        }
+        return try rows(sql) { s in
+            try check(sqlite3_bind_double(s, 1, time))
+            if let last {
+                try check(sqlite3_bind_double(s, 2, expired ? last.expires ?? time : last.accessed))
+                try bind(last.key, 3, s)
+            }
+            try check(sqlite3_bind_int64(s, last == nil ? 2 : 4, Int64(limit)))
+        }
+    }
+
+    func queryPlan(for sql: String) throws -> [String] {
+        let s = try prepare("EXPLAIN QUERY PLAN " + sql)
+        defer { sqlite3_finalize(s) }
+        var details: [String] = []
+        while true {
+            let status = sqlite3_step(s)
+            if status == SQLITE_DONE { return details }
+            try check(status, SQLITE_ROW)
+            details.append(try text(s, 3))
+        }
+    }
+
     func upsert(_ entry: Entry) throws {
-        let s = try prepare("INSERT INTO entries VALUES(?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET file=excluded.file,bytes=excluded.bytes,expires=excluded.expires,accessed=excluded.accessed")
+        let s = try prepare("""
+            INSERT INTO entries (key,file,bytes,expires,accessed) VALUES(?,?,?,?,?)
+            ON CONFLICT(key) DO UPDATE SET file=excluded.file,bytes=excluded.bytes,
+                expires=excluded.expires,accessed=excluded.accessed
+            """)
         defer { sqlite3_finalize(s) }
-        bind(entry.key, 1, s); bind(entry.file, 2, s); sqlite3_bind_int64(s, 3, entry.bytes)
-        if let expires = entry.expires { sqlite3_bind_double(s, 4, expires) } else { sqlite3_bind_null(s, 4) }
-        sqlite3_bind_double(s, 5, entry.accessed)
-        guard sqlite3_step(s) == SQLITE_DONE else { throw CacheError.database("upsert failed") }
+        try bind(entry.key, 1, s)
+        try bind(entry.file, 2, s)
+        try check(sqlite3_bind_int64(s, 3, entry.bytes))
+        if let expires = entry.expires { try check(sqlite3_bind_double(s, 4, expires)) }
+        try check(sqlite3_bind_double(s, 5, entry.accessed))
+        try check(sqlite3_step(s), SQLITE_DONE)
     }
-    func remove(_ key: String) throws {
-        let s = try prepare("DELETE FROM entries WHERE key=?"); defer { sqlite3_finalize(s) }
-        bind(key, 1, s)
-        guard sqlite3_step(s) == SQLITE_DONE else { throw CacheError.database("delete failed") }
-    }
-    func touch(_ values: [String: Double]) throws {
+
+    private func batch<T>(_ sql: String, values: [T], bindValues: (OpaquePointer, T) throws -> Void) throws {
         guard !values.isEmpty else { return }
+        let s = try prepare(sql)
+        defer { sqlite3_finalize(s) }
         try execute("BEGIN IMMEDIATE")
         do {
-            for (key, time) in values {
-                let s = try prepare("UPDATE entries SET accessed=? WHERE key=?")
-                defer { sqlite3_finalize(s) }
-                sqlite3_bind_double(s, 1, time); bind(key, 2, s)
-                guard sqlite3_step(s) == SQLITE_DONE else { throw CacheError.database("touch failed") }
+            for item in values {
+                try check(sqlite3_reset(s))
+                try bindValues(s, item)
+                try check(sqlite3_step(s), SQLITE_DONE)
+                guard sqlite3_changes(db) == 1 else { throw CacheError.invalidIndex }
             }
             try execute("COMMIT")
-        } catch { try? execute("ROLLBACK"); throw error }
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func remove(_ entries: [Entry]) throws {
+        try batch("DELETE FROM entries WHERE key=? AND file=?", values: entries) { s, entry in
+            try bind(entry.key, 1, s)
+            try bind(entry.file, 2, s)
+        }
+    }
+
+    func touch(_ values: [(String, Double)]) throws {
+        try batch("UPDATE entries SET accessed=? WHERE key=?", values: values) { s, item in
+            try check(sqlite3_bind_double(s, 1, item.1))
+            try bind(item.0, 2, s)
+        }
     }
 }
