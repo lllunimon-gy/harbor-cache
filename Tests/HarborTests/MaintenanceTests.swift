@@ -126,3 +126,27 @@ final class MaintenanceTests: XCTestCase {
         try await cache.close()
     }
 }
+
+extension MaintenanceTests {
+    func testOpeningWithSmallerCapacityAndTrimmingInSteps() async throws {
+        let original = try DiskCache(directory: root, capacity: 20, now: clock.now)
+        try await original.put(Data(repeating: 1, count: 8), forKey: "first")
+        clock.time += 1
+        try await original.put(Data(repeating: 2, count: 4), forKey: "second")
+        clock.time += 1
+        try await original.put(Data(repeating: 3, count: 5), forKey: "third")
+        try await original.close()
+        let reopened = try DiskCache(directory: root, capacity: 5, now: clock.now)
+        let before = try await reopened.usage()
+        XCTAssertEqual(before, 17)
+        let one = try await reopened.trimStep(to: 5, limit: 1)
+        XCTAssertEqual(one.removedLogicalBytes, 8)
+        XCTAssertTrue(one.hasMore)
+        _ = try await reopened.get("second")
+        let final = try await reopened.trimStep(to: 5, limit: 1)
+        XCTAssertFalse(final.hasMore)
+        let after = try await reopened.usage()
+        XCTAssertLessThanOrEqual(after, 5)
+        try await reopened.close()
+    }
+}

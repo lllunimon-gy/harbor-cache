@@ -2,6 +2,8 @@
 
 [4711581 的完整运行](https://github.com/lllunimon-gy/harbor-cache/actions/runs/51910939532) 通过 20 项 Swift 测试、3 个子进程中断实验、Release 构建和模拟器重开。第一次写入 917,504 字节，重开后读地图命中，清理手册后剩 524,288 字节。
 
+[c7940a6 的复查](https://github.com/lllunimon-gy/harbor-cache/actions/runs/51913116787) 增至 21 项 Swift 测试，额外替换一份已索引的内容为符号链接，验证拒绝读取、原目标未改动、失败计数可见。三处中断和两次启动继续通过。
+
 `testBoundedPutAndUsageDoNotMaterializeTheTable` 在已有 350 行时依次执行覆盖、新增、查用量。此过程只转换 1 行 Swift Entry。重建时读回 351 行，单页最大 128 行。查询计划可见过期索引范围查找和 LRU 索引顺序扫描，未使用临时排序树。这里的行数只统计 SQLite 返回给 Swift 的条目，不能推导 SQLite 内部访问页数或用户可见时延。
 
 ```sh

@@ -75,6 +75,7 @@ final class Index {
         guard sqlite3_column_type(statement, column) == SQLITE_TEXT,
               let bytes = sqlite3_column_text(statement, column) else { throw CacheError.invalidIndex }
         let count = Int(sqlite3_column_bytes(statement, column))
+        guard count <= 1024 else { throw CacheError.invalidIndex }
         guard let value = String(bytes: UnsafeBufferPointer(start: bytes, count: count), encoding: .utf8),
               !value.utf8.contains(0) else { throw CacheError.invalidIndex }
         return value
