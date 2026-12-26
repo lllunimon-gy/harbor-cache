@@ -53,6 +53,9 @@ private struct ShelfView: View {
             } footer: {
                 if let message = shelf.message { Text(message) }
             }
+            if !shelf.ready && !shelf.busy {
+                Button("重新打开资源架", action: shelf.start)
+            }
             Section {
                 ForEach(Pack.all) { item in
                     resource(item)
@@ -63,6 +66,7 @@ private struct ShelfView: View {
             } footer: {
                 Text("使用本地样本模拟下载。保存超过上限时会自动清理，读取会更新访问顺序。")
             }
+            .disabled(!shelf.ready)
             Section {
                 Picker("目标用量", selection: $shelf.targetKB) {
                     ForEach([384, 768, 1024, 1536], id: \.self) { Text("\($0) KiB").tag($0) }
@@ -88,6 +92,7 @@ private struct ShelfView: View {
                 }
             } header: { Text("清理预览") }
             footer: { Text("执行时会重新计算，先移除过期资源，再按最近访问时间淘汰。") }
+            .disabled(!shelf.ready)
         }
         .disabled(shelf.busy)
         .navigationTitle("离线资源")

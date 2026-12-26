@@ -87,3 +87,23 @@ final class RecoveryTests: XCTestCase {
         XCTAssertThrowsError(try DiskCache(directory: root, capacity: 32))
     }
 }
+
+extension RecoveryTests {
+    func testReplacingBlobWithLinkDoesNotReadOrDeleteTheTarget() async throws {
+        let cache = try DiskCache(directory: root, capacity: 32)
+        try await cache.put(Data([1]), forKey: "a")
+        let item = try XCTUnwrap(fm.contentsOfDirectory(at: content, includingPropertiesForKeys: nil).first)
+        let outside = root.appendingPathComponent("private-data")
+        try Data([5]).write(to: outside)
+        try fm.removeItem(at: item)
+        try fm.createSymbolicLink(at: item, withDestinationURL: outside)
+        let value = try await cache.get("a")
+        XCTAssertNil(value)
+        let stats = await cache.statistics
+        XCTAssertEqual(stats.fileDeletionFailures, 1)
+        XCTAssertEqual(stats.misses, 1)
+        XCTAssertEqual(try Data(contentsOf: outside), Data([5]))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: item.path), outside.path)
+        try await cache.close()
+    }
+}

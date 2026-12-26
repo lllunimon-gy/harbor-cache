@@ -1,12 +1,19 @@
-# 验证范围
+# 验证与复现
 
-CI 分两步：macOS 上运行 Swift Package 测试，再构建 iOS Simulator 示例 App。
-模拟器构建成功不代表真机实验完成。iOS 文件保护、系统挂起、后台执行、
-低存储空间、实际能耗必须在设备上验证。
+[4711581 的完整运行](https://github.com/lllunimon-gy/harbor-cache/actions/runs/51910939532) 通过 20 项 Swift 测试、3 个子进程中断实验、Release 构建和模拟器重开。第一次写入 917,504 字节，重开后读地图命中，清理手册后剩 524,288 字节。
 
-本版本不附虚构的性能数字。实验时填写设备型号、系统版本、提交 SHA、
-Release/Debug、数据规模、重复次数及原始输出。
+`testBoundedPutAndUsageDoNotMaterializeTheTable` 在已有 350 行时依次执行覆盖、新增、查用量。此过程只转换 1 行 Swift Entry。重建时读回 351 行，单页最大 128 行。查询计划可见过期索引范围查找和 LRU 索引顺序扫描，未使用临时排序树。这里的行数只统计 SQLite 返回给 Swift 的条目，不能推导 SQLite 内部访问页数或用户可见时延。
 
-| 场景 | 设备/系统 | 提交 | 操作 | 原始结果 |
-|---|---|---|---|---|
-| 真机验证 | 待填写 | 待填写 | 见 experiments.md | 尚未执行 |
+```sh
+swift test --enable-code-coverage
+xcodebuild -project Examples/HarborExample.xcodeproj -scheme HarborExample \
+  -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO build
+python3 Tools/simulator_smoke.py
+```
+
+在仓库根目录执行。需要 Mac、Xcode 和可用的 iPhone 模拟器运行时。脚本在本地创建并移除本次专用的模拟器，保留 `artifacts/` 中的结果与截图。两次启动共用一次安装。CI 另用最新 SDK 构建 Release 示例。
+
+隐私清单中 `C617.1` 对应应用自有目录的文件元数据检查。清单随 Swift Package 资源打包。分发前根据实际集成方式复核 [Apple 的用途说明](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons)。示例没有上传逻辑。
+
+仍需在设备上检查锁屏文件保护、磁盘接近耗尽时的写入失败、后台暂停和大库冷启动耗时。中断矩阵覆盖进程退出，没有模拟断电。

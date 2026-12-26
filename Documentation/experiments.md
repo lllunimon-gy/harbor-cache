@@ -1,25 +1,22 @@
-# 恢复与容量实验
+# 复现实验
 
-## 两个提交边界
+## 改变淘汰顺序
 
-运行 testContentFailurePreservesPreviousVersionAndRecoversOrphan：contentWritten 处抛错，
-旧值应可读，重开后 recoveredFiles 增加。再运行 testIndexCommitFailureKeepsNewVersion：
-indexCommitted 处抛错，重开后新值可读。解释为什么两次错误的结果不同。
+空资源架保存地图和手册，容量 896 KiB。目标调到 768 KiB。先读地图再刷新，随后读手册并再次刷新。观察候选如何变化。选中候选后继续访问该资源，再执行一次 trim，核对 `testTrimRecomputesAStalePreview`。
 
-这些是错误注入测试，不等于真实进程终止。真机或 macOS 宿主实验可以在相同位置设置断点，
-从外部结束进程后重启，核对文件与索引。系统掉电仍是另一类实验。
+## 过期与预算相碰
 
-## LRU 写放大
+“保存常用三项”包含 60 秒天气简报。等倒计时结束，先刷新预览，查看 expired 的位置，再点读取，应记录一次 miss。改用测试时钟把时间正好推进到截止时刻，对照 `testExpiryPagesPrecedeCapacityWithEqualTimes`，查看 270 条记录的稳定顺序。
 
-准备 100 个 key，按固定序列读取 1 万次。先测当前批量访问时间策略，再改为每次都 UPDATE。
-记录总时长与数据库/WAL 写入变化。保持同步设置和输入一致，不能只比较 API 返回耗时。
+## 中断与恢复
 
-## 失效预览
+```sh
+swift build --product harbor-probe
+python3 Tools/crash_matrix.py
+swift test --filter MaintenanceTests
+swift test --filter RecoveryTests
+```
 
-生成清理预览后，读取原本最旧的 key，再执行清理。最终淘汰应按新顺序重新计算。
-练习：为预览增加生成时间与配置版本，但不要直接复用预览文件名删除。
+脚本独立启动三个进程来准备、打断、复查每个阶段。退出码 86 是预设断点。流程结束再次用 Python SQLite 打开索引做完整性检查，并与内容目录逐文件比对。脚本只操作自己创建的临时目录。
 
-## 低空间错误
-
-在可控测试卷或注入文件写入器中制造 ENOSPC，验证旧缓存保持可读，错误能传到调用方。
-首版未自动建立测试卷；禁止通过填满日常开发磁盘来测试。
+延伸练习可在 `testFailedBatchRollsBackAllDeletes` 改变触发器的触发位置。预测中途失败时的索引行数，再看一次事务与逐项提交的差异。

@@ -30,6 +30,7 @@ final class Shelf: ObservableObject {
     @Published var targetKB = 768
 
     let capacity: Int64 = 1536 * 1024
+    @Published private(set) var ready = false
     private var cache: DiskCache?
     private let stage = ProcessInfo.processInfo.environment["HARBOR_SMOKE"]
     private var budget: Int64 { Int64(targetKB) * 1024 }
@@ -51,7 +52,12 @@ final class Shelf: ObservableObject {
                 cache = db
                 if let stage { try await smoke(stage, db) }
                 else { try await refresh(db) }
-            } catch { message = "资源架暂时不可用。\(error.localizedDescription)" }
+                ready = true
+            } catch {
+                try? await cache?.close()
+                cache = nil
+                message = "资源架暂时不可用。\(error.localizedDescription)"
+            }
         }
     }
 
@@ -106,7 +112,10 @@ final class Shelf: ObservableObject {
         }
     }
 
-    func preview() { run { _ in nil } }
+    func preview() {
+        if !ready { start(); return }
+        run { _ in nil }
+    }
 
     func trim() {
         let target = budget

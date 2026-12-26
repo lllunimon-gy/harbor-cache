@@ -57,14 +57,31 @@ def check_manifests():
 
 
 def launch(udid, stage):
-    sim("launch", udid, BUNDLE, env=dict(os.environ, SIMCTL_CHILD_HARBOR_SMOKE=stage))
     container = Path(sim("get_app_container", udid, BUNDLE, "data"))
     marker = container / "Library" / "Caches" / f"harbor-{stage}.json"
-    deadline = time.monotonic() + 45
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(0.25)
-    # Give the view time to render before capturing evidence.
-    time.sleep(2)
+    if marker.exists():
+        raise RuntimeError(f"Unexpected stale result for {stage}")
+    print(f"Launching {stage}", flush=True)
+    env = dict(os.environ, SIMCTL_CHILD_HARBOR_SMOKE=stage)
+    # Cold CoreSimulator services can delay simctl even after the app has started.
+    # The marker is produced at the end of this launch by the real app, never by the driver.
+    command = ["xcrun", "simctl", "launch", udid, BUNDLE]
+    with subprocess.Popen(command, env=env) as launch_process:
+        deadline = time.monotonic() + 180
+        while not marker.exists() and time.monotonic() < deadline:
+            if launch_process.poll() not in (None, 0):
+                break
+            time.sleep(0.5)
+        if launch_process.poll() is None:
+            try:
+                launch_process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                launch_process.kill()
+                launch_process.wait()
+        if not marker.exists():
+            print("No result after launch, simctl exit", launch_process.returncode, flush=True)
+    # Render a full frame before capturing evidence.
+    time.sleep(4)
     sim("io", udid, "screenshot", str(OUTPUT / f"harbor-{stage}.png"))
     if not marker.exists():
         raise RuntimeError(f"{stage} failed to finish")
@@ -96,6 +113,7 @@ def main():
         sim("install", udid, str(APP))
         seed = launch(udid, "seed")
         sim("terminate", udid, BUNDLE)
+        time.sleep(1)
         reopened = launch(udid, "reopen")
         verify(seed, reopened)
         print("Harbor relaunch: PASS")

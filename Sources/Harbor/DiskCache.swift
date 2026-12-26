@@ -106,8 +106,7 @@ public actor DiskCache {
     public func remove(_ key: String) throws {
         try validate(key)
         guard let item = try db().find(key) else { return }
-        let failures = try discard([item], evicted: false)
-        if !failures.isEmpty { throw CacheError.unsafeDirectory }
+        _ = try discard([item], evicted: false, reportFirstFailure: true)
     }
 
     public func flushAccessTimes() throws {
@@ -190,7 +189,7 @@ extension DiskCache {
         return result
     }
 
-    private func discard(_ entries: [Entry], evicted: Bool) throws -> [String] {
+    private func discard(_ entries: [Entry], evicted: Bool, reportFirstFailure: Bool = false) throws -> [String] {
         guard !entries.isEmpty else { return [] }
         try db().remove(entries)
         for entry in entries {
@@ -204,8 +203,9 @@ extension DiskCache {
         for entry in entries {
             do { try files.unlink(entry.file) }
             catch {
-                failures.append(entry.file)
                 statistics.fileDeletionFailures += 1
+                if reportFirstFailure { throw error }
+                failures.append(entry.file)
             }
         }
         return failures
