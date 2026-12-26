@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="1024" height="1024">
+  <title>Harbor · gy</title>
+  <defs>
+    <linearGradient id="base" x1="0.12" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#117e98"/>
+      <stop offset="1" stop-color="#072b4b"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" fill="url(#base)"/>
+  <path d="M38 37 L64 23 L90 37 L64 51 Z" fill="#ffe19b"/>
+  <path d="M33 45 L60 59 V74 L33 61Z" fill="#d9fbf7"/><path d="M95 45 L68 59 V74 L95 61Z" fill="#81e9d9"/>
+  <path d="M21 65 L57 83 Q64 87 71 83 L107 65 L101 81 C93 98 84 102 64 103 C44 102 35 98 27 81Z" fill="#f4ffff"/>
+  <path d="M30 103 Q38 108 47 105 L55 102 Q64 98 73 102 L81 105 Q90 108 98 103" stroke="#53e6cc" stroke-width="6" fill="none" stroke-linecap="round"/>
+</svg>

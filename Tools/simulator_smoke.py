@@ -40,12 +40,17 @@ def device():
     return sim("create", "Harbor-" + uuid.uuid4().hex[:8], model, runtime)
 
 
-def check_manifests():
+def check_bundle():
+    info = plistlib.loads((APP / "Info.plist").read_bytes())
+    if info.get("CFBundleDisplayName") != "Harbor" or info.get("CFBundleIdentifier") != BUNDLE:
+        raise AssertionError("Unexpected app identity")
+    primary = info.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+    if primary.get("CFBundleIconName") != "AppIcon" or not (APP / "Assets.car").is_file():
+        raise AssertionError("AppIcon missing from the compiled asset catalog")
     manifests = list(APP.glob("*.bundle/PrivacyInfo.xcprivacy"))
     if not manifests:
         raise AssertionError("Package privacy manifest missing from app")
-    if False:
-        manifests.append(APP / "PrivacyInfo.xcprivacy")
+
     for path in manifests:
         info = plistlib.loads(path.read_bytes())
         if info["NSPrivacyTracking"] or info["NSPrivacyCollectedDataTypes"]:
@@ -56,31 +61,44 @@ def check_manifests():
             raise AssertionError(f"Missing expected declaration in {path}")
 
 
+def start_app(udid, stage, marker, env, *arguments):
+    if marker.exists():
+        raise RuntimeError(f"Unexpected stale result for {stage}")
+    command = ["xcrun", "simctl", "launch", udid, BUNDLE, *arguments]
+    for attempt in range(2):
+        print(f"Launching {stage}, attempt {attempt + 1}", flush=True)
+        try:
+            result = subprocess.run(command, env=env, stdout=subprocess.PIPE, timeout=120, check=True)
+            print(result.stdout.decode(errors="replace").strip(), flush=True)
+            return
+        except subprocess.TimeoutExpired as timeout:
+            if marker.exists():
+                # The app ran but CoreSimulator did not acknowledge the request in time.
+                print("App produced its marker before simctl returned", flush=True)
+                return
+            if attempt or stage not in ("seed", "lab") or timeout.stdout:
+                raise
+            # Retry only the first cold launch when simctl has not supplied a PID.
+            # Never retry a completed launch, a business assertion, or a reopen.
+            time.sleep(3)
+            if marker.exists():
+                return
+            print("Cold launch timed out without PID or marker", flush=True)
+
+
+def wait_for_marker(marker, timeout=90):
+    deadline = time.monotonic() + timeout
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.5)
+    return marker.exists()
+
+
 def launch(udid, stage):
     container = Path(sim("get_app_container", udid, BUNDLE, "data"))
     marker = container / "Library" / "Caches" / f"harbor-{stage}.json"
-    if marker.exists():
-        raise RuntimeError(f"Unexpected stale result for {stage}")
-    print(f"Launching {stage}", flush=True)
     env = dict(os.environ, SIMCTL_CHILD_HARBOR_SMOKE=stage)
-    # Cold CoreSimulator services can delay simctl even after the app has started.
-    # The marker is produced at the end of this launch by the real app, never by the driver.
-    command = ["xcrun", "simctl", "launch", udid, BUNDLE]
-    with subprocess.Popen(command, env=env) as launch_process:
-        deadline = time.monotonic() + 180
-        while not marker.exists() and time.monotonic() < deadline:
-            if launch_process.poll() not in (None, 0):
-                break
-            time.sleep(0.5)
-        if launch_process.poll() is None:
-            try:
-                launch_process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                launch_process.kill()
-                launch_process.wait()
-        if not marker.exists():
-            print("No result after launch, simctl exit", launch_process.returncode, flush=True)
-    # Render a full frame before capturing evidence.
+    start_app(udid, stage, marker, env)
+    wait_for_marker(marker)
     time.sleep(4)
     sim("io", udid, "screenshot", str(OUTPUT / f"harbor-{stage}.png"))
     if not marker.exists():
@@ -103,7 +121,7 @@ def verify(seed, reopened):
 
 
 def main():
-    check_manifests()
+    check_bundle()
     OUTPUT.mkdir(exist_ok=True)
     udid = device()
     try:
