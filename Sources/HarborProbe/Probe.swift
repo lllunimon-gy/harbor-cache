@@ -9,8 +9,11 @@ struct Probe {
     static func main() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.count == 3, let stage = CacheWriteStage(rawValue: args[1]),
-              UUID(uuidString: args[2]) != nil else { throw Failure.badArguments }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("HarborProbe-\(args[2])")
+              UUID(uuidString: args[2]) != nil,
+              let base = ProcessInfo.processInfo.environment["HARBOR_PROBE_TMP"],
+              base.hasPrefix("/") else { throw Failure.badArguments }
+        let directory = URL(fileURLWithPath: base, isDirectory: true)
+            .appendingPathComponent("HarborProbe-\(args[2])")
         let config = directory.appendingPathComponent("probe.txt")
         switch args[0] {
         case "seed":

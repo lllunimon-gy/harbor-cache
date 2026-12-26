@@ -9,7 +9,7 @@ import uuid
 for stage in ("contentWritten", "indexCommitted", "indexRemoved"):
     with tempfile.TemporaryDirectory() as workspace:
         name = str(uuid.uuid4())
-        env = dict(os.environ, TMPDIR=workspace + "/")
+        env = dict(os.environ, HARBOR_PROBE_TMP=str(Path(workspace).resolve()))
 
         def run(command):
             return subprocess.run([".build/debug/harbor-probe", command, stage, name],
